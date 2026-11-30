@@ -20,5 +20,12 @@ node_modules/
 /rust-desktop/
 /rust-desktop/target/
 
+# .NET
+/dotnet-desktop/bin/
+/dotnet-desktop/obj/
+/tests/dotnet_chat_archive/bin/
+/tests/dotnet_chat_archive/obj/
+
 # Desktop app Bilibili recordings
 /recordings/
+dotnet-desktop/

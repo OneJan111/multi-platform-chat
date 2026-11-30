@@ -22,6 +22,7 @@ import threading
 import time
 from collections import Counter, OrderedDict, defaultdict
 from datetime import datetime, timezone
+from itertools import chain
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from urllib.parse import urlencode
@@ -35,6 +36,19 @@ _ROOT = Path(__file__).resolve().parent
 _MAX_ARCHIVE_SESSIONS = 200
 _MAX_SESSION_MESSAGES = 5000
 _MAX_ARCHIVE_DISPLAY_MESSAGES = 500
+_MAX_CHAT_IMAGE_CACHE_BYTES = 16 * 1024 * 1024
+_MAX_CHAT_IMAGE_CACHE_ENTRIES = 256
+_MAX_CHAT_IMAGE_DOWNLOADS = 8
+_MAX_BILIBILI_AVATAR_DOWNLOADS = 8
+_MAX_TRANSLATION_TASKS = 20
+_MAX_PENDING_ROOM_EVENT_WRITES = 16
+_MAX_EMOTE_IMAGE_WORKERS = 4
+_MAX_EMOTE_PREVIEW_PIXMAPS = 8
+_MAX_GIFT_CATALOGS = 32
+_MAX_DESKTOP_GIFT_EVENT_IDS = 4000
+_MAX_DESKTOP_THANKED_IDS = 4000
+_MAX_BILIBILI_AVATAR_FAILURES = 500
+_MAX_TRANSCRIPTION_DISPLAY_SEGMENTS = 2000
 
 
 _CHAT_LAYOUT_BREAKPOINT = 1000
@@ -176,6 +190,32 @@ def _accumulate_bilibili_gift_revenue(window, messages: list[dict]) -> None:
                 continue
             events[event_key] = amount
         totals[monitor_id] = totals.get(monitor_id, 0.0) + amount
+
+
+def _trim_desktop_gift_event_history(events: OrderedDict) -> None:
+    while len(events) > _MAX_DESKTOP_GIFT_EVENT_IDS:
+        events.popitem(last=False)
+
+
+def _trim_desktop_thanked_ids(thanked_ids: OrderedDict) -> None:
+    while len(thanked_ids) > _MAX_DESKTOP_THANKED_IDS:
+        thanked_ids.popitem(last=False)
+
+
+def _remember_desktop_gift_catalog_failure(
+    failures: OrderedDict, key: tuple[str, str], failed_at: float
+) -> None:
+    failures.pop(key, None)
+    failures[key] = failed_at
+    while len(failures) > _MAX_GIFT_CATALOGS:
+        failures.popitem(last=False)
+
+
+def _remember_bilibili_avatar_failure(failures: OrderedDict, uid: str, failed_at: float) -> None:
+    failures.pop(uid, None)
+    failures[uid] = failed_at
+    while len(failures) > _MAX_BILIBILI_AVATAR_FAILURES:
+        failures.popitem(last=False)
 
 
 def _archive_monitor_target(
@@ -383,8 +423,15 @@ def _memory_collection_metrics(window) -> dict[str, int]:
         ),
         "task_callbacks_pending": len(getattr(window, "_task_bridges", [])),
         "bilibili_avatar_cache_entries": len(getattr(window, "_bilibili_avatar_cache", {})),
+        "bilibili_gift_event_ids": len(
+            getattr(window, "_bilibili_gift_events", {})
+        ),
+        "desktop_thanked_ids": len(getattr(window, "_thanked_ids", {})),
         "bilibili_avatars_pending": len(getattr(window, "_bilibili_avatars_pending", set())),
         "bilibili_avatar_failures": len(getattr(window, "_bilibili_avatar_failures", {})),
+        "gift_catalog_cache_entries": len(getattr(window, "_gift_catalogs", {})),
+        "gift_catalogs_pending": len(getattr(window, "_gift_catalog_pending", set())),
+        "gift_catalog_failures": len(getattr(window, "_gift_catalog_failures", {})),
         "live_notifications": len(getattr(window, "_live_notifications", [])),
         **queue_metrics(),
         **getattr(window, "_memory_work_counters", {}),
@@ -527,6 +574,37 @@ def _archive_messages_newest_first(
 ) -> list[dict]:
     # Archives are appended chronologically, so the newest messages are last.
     return list(reversed(messages[-limit:])) if limit > 0 else []
+
+
+def _trim_archive_messages_for_display(archive: dict) -> None:
+    for session in archive["sessions"]:
+        messages = session["messages"]
+        session["message_count"] = session.pop(
+            "_archive_message_count", len(messages)
+        )
+        if len(messages) > _MAX_ARCHIVE_DISPLAY_MESSAGES:
+            session["messages"] = messages[-_MAX_ARCHIVE_DISPLAY_MESSAGES:]
+
+
+def _trim_transcription_display_segments(
+    sessions: list[dict], limit: int = _MAX_TRANSCRIPTION_DISPLAY_SEGMENTS
+) -> list[dict]:
+    excess = max(
+        0,
+        sum(len(session["display_segments"]) for session in sessions) - limit,
+    )
+    for session in sessions:
+        if not excess:
+            break
+        display_segments = session["display_segments"]
+        removed = min(excess, len(display_segments))
+        del display_segments[:removed]
+        excess -= removed
+    return [
+        segment
+        for session in sessions
+        for segment in session["display_segments"]
+    ]
 
 
 def _archive_messages_as_tsv(messages: list[dict], headers: tuple[str, ...]) -> str:
@@ -993,14 +1071,18 @@ def _existing_lrc_offset(path: Path | str) -> float:
     source = Path(path)
     if not source.exists() or source.suffix.lower() != ".lrc":
         return 0
-    contents = source.read_text(encoding="utf-8")
-    timestamps = [
-        int(minutes) * 60 + int(seconds) + int(centiseconds) / 100
-        for minutes, seconds, centiseconds in re.findall(
-            r"\[(\d+):(\d{2})\.(\d{2})\]", contents
-        )
-    ]
-    return max(timestamps, default=-8) + 8
+    latest_timestamp = -8
+    with source.open(encoding="utf-8") as contents:
+        for line in contents:
+            for match in re.finditer(
+                r"\[(\d+):(\d{2})\.(\d{2})\]", line
+            ):
+                minutes, seconds, centiseconds = match.groups()
+                timestamp = (
+                    int(minutes) * 60 + int(seconds) + int(centiseconds) / 100
+                )
+                latest_timestamp = max(latest_timestamp, timestamp)
+    return latest_timestamp + 8
 
 
 def _recording_status_action(previous_live: bool | None, live: bool, armed: bool) -> str | None:
@@ -1112,11 +1194,82 @@ def _chat_image_size(data: bytes, maximum: int):
     )
 
 
+def _chat_preview_pixmap(data: bytes, maximum: int):
+    buffer = QtCore.QBuffer()
+    buffer.setData(data)
+    if not buffer.open(QtCore.QIODevice.OpenModeFlag.ReadOnly):
+        return None
+    reader = QtGui.QImageReader(buffer)
+    size = reader.size()
+    if size.isValid():
+        reader.setScaledSize(
+            size.scaled(
+                maximum,
+                maximum,
+                QtCore.Qt.AspectRatioMode.KeepAspectRatio,
+            )
+        )
+    image = reader.read()
+    return QtGui.QPixmap.fromImage(image) if not image.isNull() else None
+
+
 def _chat_image_dimensions(data: bytes, maximum: int) -> str:
     size = _chat_image_size(data, maximum)
     if not size.isValid():
         return f'height="{maximum}"'
     return f'width="{max(1, size.width())}" height="{max(1, size.height())}"'
+
+
+def _get_chat_image(cache, url: str):
+    if url not in cache:
+        return None
+    image = cache.pop(url)
+    cache[url] = image
+    return image
+
+
+def _remember_chat_image(cache, url: str, image) -> None:
+    cache.pop(url, None)
+    cache[url] = image
+    cache_bytes = sum(
+        len(value[1])
+        for value in cache.values()
+        if isinstance(value, tuple)
+        and len(value) > 1
+        and isinstance(value[1], bytes)
+    )
+    while (
+        len(cache) > _MAX_CHAT_IMAGE_CACHE_ENTRIES
+        or cache_bytes > _MAX_CHAT_IMAGE_CACHE_BYTES
+    ):
+        oldest_url = next(iter(cache))
+        removed = cache.pop(oldest_url)
+        if (
+            isinstance(removed, tuple)
+            and len(removed) > 1
+            and isinstance(removed[1], bytes)
+        ):
+            cache_bytes -= len(removed[1])
+
+
+def _next_chat_image_batch(urls, cached_urls, pending_urls, limit: int):
+    available = max(0, limit - len(pending_urls))
+    if not available:
+        return []
+    batch = []
+    for url in urls:
+        if url not in cached_urls and url not in pending_urls:
+            batch.append(url)
+            if len(batch) == available:
+                break
+    return batch
+
+
+def _next_bilibili_avatar_batch(author_ids, pending_ids, limit: int) -> list[str]:
+    available = max(0, limit - len(pending_ids))
+    if not available:
+        return []
+    return sorted(uid for uid in author_ids if uid not in pending_ids)[:available]
 
 
 def _selected_send_destinations(
@@ -1275,6 +1428,34 @@ class DesktopChatArchive:
                 archive = self._read()
                 if self.path.exists():
                     self._write_sessions(archive["sessions"])
+            return {"ok": True, "archive": archive, "path": str(self.path)}
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            return {"ok": False, "error": f"Could not load chat archive: {exc}"}
+
+    def load_archive_for_display(self) -> dict:
+        try:
+            with self._lock:
+                if self.path.exists():
+                    archive = self._read()
+                    self._write_sessions(archive["sessions"])
+                    _trim_archive_messages_for_display(archive)
+                else:
+                    archive = {"version": 1, "sessions": []}
+                    if self.sessions_path.exists():
+                        for path in sorted(self.sessions_path.glob("*.json")):
+                            separate_archive = self._read_path(path)
+                            if len(separate_archive["sessions"]) != 1:
+                                raise ValueError(
+                                    f"Chat archive file {path.name} must contain exactly one room."
+                                )
+                            session = separate_archive["sessions"][0]
+                            session["_archive_message_count"] = len(
+                                session["messages"]
+                            )
+                            _trim_archive_messages_for_display(
+                                {"sessions": [session]}
+                            )
+                            archive["sessions"].append(session)
             return {"ok": True, "archive": archive, "path": str(self.path)}
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             return {"ok": False, "error": f"Could not load chat archive: {exc}"}
@@ -1683,9 +1864,8 @@ def _submit_emote_image_loads(
     on_finished,
     cancelled,
     download=_download_emote_image,
-):
+) -> None:
     """Load each image independently and report it as soon as it is ready."""
-    requests_for_images = list(requests_for_images)
     remaining = len(requests_for_images)
     lock = threading.Lock()
 
@@ -1698,7 +1878,7 @@ def _submit_emote_image_loads(
 
     if not remaining:
         notify(on_finished)
-        return []
+        return
 
     def load(url):
         if cancelled():
@@ -1730,12 +1910,9 @@ def _submit_emote_image_loads(
         if finished:
             notify(on_finished)
 
-    futures = []
     for index, url in requests_for_images:
         future = pool.submit(load, url)
         future.add_done_callback(lambda item, index=index: done(item, index))
-        futures.append(future)
-    return futures
 
 
 if QtCore is not None:
@@ -2361,13 +2538,13 @@ if QtCore is not None:
             self._messages = []
             self._paid = []
             self._bilibili_gift_revenue = {}
-            self._bilibili_gift_events = {}
+            self._bilibili_gift_events = OrderedDict()
             self._joins = []
-            self._chat_image_cache = {}
+            self._chat_image_cache = OrderedDict()
             self._chat_images_pending = set()
             self._bilibili_avatar_cache = {}
             self._bilibili_avatars_pending = set()
-            self._bilibili_avatar_failures = {}
+            self._bilibili_avatar_failures = OrderedDict()
             self._segments = []
             self._transcription_sessions = []
             self._transcription_armed_id = None
@@ -2385,7 +2562,8 @@ if QtCore is not None:
                 max_workers=1, thread_name_prefix="desktop-archive"
             )
             self._emote_image_pool = concurrent.futures.ThreadPoolExecutor(
-                max_workers=16, thread_name_prefix="emote-images"
+                max_workers=_MAX_EMOTE_IMAGE_WORKERS,
+                thread_name_prefix="emote-images",
             )
             self._activity = []
             self._hotspot_events = []
@@ -2397,6 +2575,9 @@ if QtCore is not None:
             self._event_executor = concurrent.futures.ThreadPoolExecutor(
                 max_workers=1, thread_name_prefix="desktop-room-events"
             )
+            self._event_write_slots = threading.BoundedSemaphore(
+                _MAX_PENDING_ROOM_EVENT_WRITES
+            )
             if self.config.ANALYTICS_ENABLED:
                 from src.room_events import RoomEvents
 
@@ -2404,7 +2585,10 @@ if QtCore is not None:
                     self._event_store = RoomEvents(_room_events_path())
                 except Exception:
                     logging.getLogger(__name__).exception("Room event history is unavailable.")
-            self._thanked_ids = set(self._settings.value("thanked_ids", [], type=list))
+            self._thanked_ids = OrderedDict.fromkeys(
+                self._settings.value("thanked_ids", [], type=list)
+            )
+            _trim_desktop_thanked_ids(self._thanked_ids)
             self._active_feed = "chat"
             self._feed_scroll_paused = {"chat": False, "paid": False}
             self._feed_paused_messages = {"chat": None, "paid": None}
@@ -2412,6 +2596,9 @@ if QtCore is not None:
             self._tts_selection_generation = 0
             self._audio_queue = []
             self._tts_task_slots = threading.BoundedSemaphore(config.TTS_TASK_LIMIT)
+            self._translation_task_slots = threading.BoundedSemaphore(
+                _MAX_TRANSLATION_TASKS
+            )
             self._audio_buffer = None
             self._translate_enabled = self._settings.value("translate_enabled", False, type=bool)
             self._translate_target = self._settings.value("translate_target", "en", type=str)
@@ -5045,6 +5232,7 @@ if QtCore is not None:
             if not messages:
                 return
             _accumulate_bilibili_gift_revenue(self, messages)
+            _trim_desktop_gift_event_history(self._bilibili_gift_events)
             if self._event_store is not None:
                 from src.room_events import RoomEvents
 
@@ -5130,7 +5318,7 @@ if QtCore is not None:
                             time.sleep(0.4)
                         return ""
 
-                    self._run_task(
+                    self._run_translation_task(
                         resolve_translation,
                         lambda translated, msg=msg: self._translation_ready(msg, translated),
                     )
@@ -5241,6 +5429,29 @@ if QtCore is not None:
             self._tts_task_slots.release()
             _count_memory_work(self, "tts_tasks_pending", -1)
 
+        def _run_translation_task(self, function, callback):
+            if not self._translation_task_slots.acquire(blocking=False):
+                _count_memory_work(self, "translation_tasks_dropped_total")
+                self.statusBar().showMessage(
+                    "Translation task queue full; skipped incoming translation.",
+                    5000,
+                )
+                return
+            try:
+                _count_memory_work(self, "translation_tasks_pending")
+                self._run_task(
+                    function,
+                    callback,
+                    on_finished=self._translation_task_finished,
+                )
+            except RuntimeError:
+                self._translation_task_finished()
+                raise
+
+        def _translation_task_finished(self):
+            self._translation_task_slots.release()
+            _count_memory_work(self, "translation_tasks_pending", -1)
+
         def _speak_message(self, text, rate, volume, lang, paid, target, translate_message, skip_name, author, message):
             from src import translate
             from src.tts import format_announcement, format_message, speak, speak_async
@@ -5323,9 +5534,12 @@ if QtCore is not None:
                     self, "chat_room_selectors", {}
                 ).items()
             }
-            feed_messages = {"paid": self._paid, "joins": self._joins}.get(
-                feed, self._messages + self._paid
-            )
+            if feed == "paid":
+                feed_messages = self._paid
+            elif feed == "joins":
+                feed_messages = self._joins
+            else:
+                feed_messages = chain(self._messages, self._paid)
             messages = [
                 message
                 for message in feed_messages
@@ -5438,9 +5652,9 @@ if QtCore is not None:
             from src import emotes
 
             if not hasattr(self, "_gift_catalogs"):
-                self._gift_catalogs = {}
+                self._gift_catalogs = OrderedDict()
                 self._gift_catalog_pending = set()
-                self._gift_catalog_failures = {}
+                self._gift_catalog_failures = OrderedDict()
             for message in messages:
                 platform = str(message.get("platform", "")).lower()
                 if message.get("type") != "gift" or platform not in ("bilibili", "missevan"):
@@ -5458,6 +5672,7 @@ if QtCore is not None:
                             message[field] = url
                 elif (
                     key not in self._gift_catalog_pending
+                    and len(self._gift_catalog_pending) < _MAX_GIFT_CATALOGS
                     and time.monotonic()
                     - self._gift_catalog_failures.get(key, float("-inf")) >= 300
                 ):
@@ -5467,15 +5682,19 @@ if QtCore is not None:
 
                     def catalog_loaded(catalog, key=key):
                         self._gift_catalog_pending.discard(key)
-                        if len(self._gift_catalogs) >= 32:
-                            self._gift_catalogs.pop(next(iter(self._gift_catalogs)))
+                        self._gift_catalog_failures.pop(key, None)
+                        if len(self._gift_catalogs) >= _MAX_GIFT_CATALOGS:
+                            self._gift_catalogs.popitem(last=False)
                         self._gift_catalogs[key] = catalog
                         self._queue_chat_images(self._paid)
                         self._refresh_feeds()
 
                     def catalog_finished(key=key):
                         self._gift_catalog_pending.discard(key)
-                        self._gift_catalog_failures[key] = time.monotonic()
+                        _remember_desktop_gift_catalog_failure(
+                            self._gift_catalog_failures, key, time.monotonic()
+                        )
+                        self._queue_chat_images(self._paid)
 
                     self._run_task(
                         lambda key=key: gift_assets.fetch_catalog(*key),
@@ -5520,8 +5739,16 @@ if QtCore is not None:
                 membership_icon = emotes.safe_badge_url(message.get("membership_icon", ""))
                 if membership_icon:
                     urls.add(membership_icon)
-            if missing_avatars:
-                avatar_batch = sorted(missing_avatars)[:8]
+            if (
+                missing_avatars
+                and len(self._bilibili_avatars_pending)
+                < _MAX_BILIBILI_AVATAR_DOWNLOADS
+            ):
+                avatar_batch = _next_bilibili_avatar_batch(
+                    missing_avatars,
+                    self._bilibili_avatars_pending,
+                    _MAX_BILIBILI_AVATAR_DOWNLOADS,
+                )
                 self._bilibili_avatars_pending.update(avatar_batch)
 
                 def fetch_avatars():
@@ -5545,11 +5772,20 @@ if QtCore is not None:
                             self._bilibili_avatar_cache[uid] = url
                             self._bilibili_avatar_failures.pop(uid, None)
                         else:
-                            self._bilibili_avatar_failures[uid] = time.monotonic()
+                            _remember_bilibili_avatar_failure(
+                                self._bilibili_avatar_failures,
+                                uid,
+                                time.monotonic(),
+                            )
                     self._refresh_feeds()
 
                 self._run_task(fetch_avatars, avatars_downloaded)
-            pending = urls - self._chat_image_cache.keys() - self._chat_images_pending
+            pending = _next_chat_image_batch(
+                urls,
+                self._chat_image_cache.keys(),
+                self._chat_images_pending,
+                _MAX_CHAT_IMAGE_DOWNLOADS,
+            )
             if not pending:
                 return
             self._chat_images_pending.update(pending)
@@ -5574,17 +5810,14 @@ if QtCore is not None:
                     except requests.RequestException:
                         return url, None
 
-                with ThreadPoolExecutor(max_workers=8) as pool:
+                with ThreadPoolExecutor(max_workers=_MAX_CHAT_IMAGE_DOWNLOADS) as pool:
                     return list(pool.map(fetch, pending))
 
             def downloaded(results):
-                has_images = False
                 for url, image in results:
                     self._chat_images_pending.discard(url)
-                    self._chat_image_cache[url] = image
-                    has_images = has_images or image is not None
-                if has_images:
-                    self._refresh_feeds()
+                    _remember_chat_image(self._chat_image_cache, url, image)
+                self._refresh_feeds()
 
             self._run_task(download, downloaded)
 
@@ -5644,14 +5877,16 @@ if QtCore is not None:
                         for url in msg["emotes"].values()
                     )
                 signature = (
-                    json.dumps(msg, ensure_ascii=True, default=str),
+                    hashlib.sha256(
+                        json.dumps(msg, ensure_ascii=True, default=str).encode("utf-8")
+                    ).digest(),
                     self._ui_language,
                     self.show_reading.isChecked(),
                     bool(getattr(self, "gift_effects", None) and self.gift_effects.isChecked()),
                     view.font().toString(),
                     msg.get("id") in self._thanked_ids,
                     tuple(
-                        (url, bool(self._chat_image_cache.get(url)))
+                        (url, bool(_get_chat_image(self._chat_image_cache, url)))
                         for url in image_urls
                     ),
                 )
@@ -5709,7 +5944,9 @@ if QtCore is not None:
                 if flags:
                     prefix += f"  ({' · '.join(flags)})"
                 if membership_icon:
-                    membership_badge = self._chat_image_cache.get(membership_icon)
+                    membership_badge = _get_chat_image(
+                        self._chat_image_cache, membership_icon
+                    )
                     if membership_badge:
                         mime, data = membership_badge
                         encoded = base64.b64encode(data).decode("ascii")
@@ -5756,7 +5993,9 @@ if QtCore is not None:
                     parts = [message_text]
                 rendered_parts = []
                 for part in parts:
-                    image = self._chat_image_cache.get(replacements.get(part, "")) if part in replacements else None
+                    image = _get_chat_image(
+                        self._chat_image_cache, replacements.get(part, "")
+                    ) if part in replacements else None
                     if image:
                         mime, data = image
                         encoded = base64.b64encode(data).decode("ascii")
@@ -5769,14 +6008,15 @@ if QtCore is not None:
                 body = "".join(rendered_parts)
                 text = f"<b>{html.escape(prefix)}{membership_badge_markup}{fan_medal_markup}</b><br>{body}"
                 sticker_url = emotes.safe_chat_image_url(msg.get("sticker_url", ""))
-                sticker = self._chat_image_cache.get(sticker_url)
+                sticker = _get_chat_image(self._chat_image_cache, sticker_url)
                 animate_gift = (
                     msg.get("type") == "gift"
                     and getattr(self, "gift_effects", None)
                     and self.gift_effects.isChecked()
                 )
-                animation = self._chat_image_cache.get(
-                    emotes.safe_chat_image_url(msg.get("gift_animation_url", ""))
+                animation = _get_chat_image(
+                    self._chat_image_cache,
+                    emotes.safe_chat_image_url(msg.get("gift_animation_url", "")),
                 ) if animate_gift else None
                 # YouTube may provide an animated gift image in its ordinary image field.
                 movie_image = (animation or sticker) if animate_gift else None
@@ -5827,7 +6067,7 @@ if QtCore is not None:
                 avatar_url = _message_avatar_url(
                     msg, self._bilibili_avatar_cache
                 )
-                avatar_image = self._chat_image_cache.get(avatar_url)
+                avatar_image = _get_chat_image(self._chat_image_cache, avatar_url)
                 avatar_loaded = False
                 if avatar_image:
                     pixmap = QtGui.QPixmap()
@@ -6152,10 +6392,11 @@ if QtCore is not None:
                 return
             msg_id = str(msg.get("id", ""))
             if msg_id in self._thanked_ids:
-                self._thanked_ids.remove(msg_id)
+                del self._thanked_ids[msg_id]
             else:
-                self._thanked_ids.add(msg_id)
-            self._settings.setValue("thanked_ids", sorted(self._thanked_ids))
+                self._thanked_ids[msg_id] = None
+                _trim_desktop_thanked_ids(self._thanked_ids)
+            self._settings.setValue("thanked_ids", list(self._thanked_ids))
             self._refresh_feeds()
             self.statusBar().showMessage(f"Marked {msg.get('author', 'message')} as thanked.", 5000)
 
@@ -6201,20 +6442,31 @@ if QtCore is not None:
                 preview.clear()
 
             def show_preview(item):
-                pixmap = item.data(QtCore.Qt.ItemDataRole.UserRole + 1)
+                url = item.data(QtCore.Qt.ItemDataRole.UserRole + 1)
+                pixmap = preview_pixmaps.get(url)
+                if pixmap is not None:
+                    preview_pixmaps.move_to_end(url)
+                elif url:
+                    data = self._emote_cache.get_image(url)
+                    pixmap = _chat_preview_pixmap(data, 170) if data else None
+                    if pixmap is not None:
+                        preview_pixmaps[url] = pixmap
+                    if len(preview_pixmaps) > _MAX_EMOTE_PREVIEW_PIXMAPS:
+                            preview_pixmaps.popitem(last=False)
                 if pixmap is not None and not pixmap.isNull():
-                    preview.setPixmap(pixmap.scaled(
-                        170, 170,
-                        QtCore.Qt.AspectRatioMode.KeepAspectRatio,
-                        QtCore.Qt.TransformationMode.SmoothTransformation,
-                    ))
+                    preview.setPixmap(pixmap)
                 else:
-                    preview.setText(item.text())
+                    icon = item.icon().pixmap(64, 64)
+                    if not icon.isNull():
+                        preview.setPixmap(icon)
+                    else:
+                        preview.setText(item.text())
 
             close_button = QtWidgets.QPushButton(translate("Close"))
             close_button.clicked.connect(sites.reject)
             layout.addWidget(close_button)
             groups = []
+            preview_pixmaps = OrderedDict()
             active_room = ""
             thumbnail_generation = 0
             load_generation = 0
@@ -6238,6 +6490,7 @@ if QtCore is not None:
                 nonlocal thumbnail_generation
                 thumbnail_generation += 1
                 groups.clear()
+                preview_pixmaps.clear()
                 while sections_layout.count():
                     item = sections_layout.takeAt(0)
                     if item.widget():
@@ -6376,6 +6629,9 @@ if QtCore is not None:
                     url = emotes.safe_chat_image_url(url)
                     if url:
                         requests_for_images.append((index, url))
+                        group["grid"].item(index).setData(
+                            QtCore.Qt.ItemDataRole.UserRole + 1, url
+                        )
                 if not requests_for_images:
                     return
 
@@ -6395,11 +6651,8 @@ if QtCore is not None:
                     if not data or index >= group["grid"].count():
                         progress["failed"] += 1
                         return
-                    pixmap = QtGui.QPixmap()
-                    if pixmap.loadFromData(data):
-                        group["grid"].item(index).setData(
-                            QtCore.Qt.ItemDataRole.UserRole + 1, pixmap
-                        )
+                    pixmap = _chat_preview_pixmap(data, 170)
+                    if pixmap is not None:
                         group["grid"].item(index).setIcon(QtGui.QIcon(pixmap.scaled(
                             64, 64,
                             QtCore.Qt.AspectRatioMode.KeepAspectRatio,
@@ -7840,6 +8093,8 @@ if QtCore is not None:
                         "worker": self._transcriber,
                         "skip": 0,
                         "appended": 0,
+                        "displayed": 0,
+                        "display_segments": [],
                         "path": self._transcription_destination,
                         "lrc_offset": self._transcription_lrc_offset,
                     }
@@ -7858,14 +8113,16 @@ if QtCore is not None:
 
         def _clear_transcriptions(self):
             for session in self._transcription_sessions:
-                session["skip"] = len(session["worker"].snapshot()["segments"])
+                session["skip"] = session["worker"].segment_count
+                session["displayed"] = session["skip"]
+                session["display_segments"].clear()
             self._segments = []
             self.transcription_output.clear()
 
         def _poll_transcription(self):
             if not self._transcriber:
                 return
-            snapshot = self._transcriber.snapshot()
+            snapshot = self._transcriber.snapshot(include_segments=False)
             waiting = (
                 self._transcription_armed_id is not None
                 and not self._live_states.get(self._transcription_armed_id, False)
@@ -7877,20 +8134,22 @@ if QtCore is not None:
             )
             append_error = ""
             for session in self._transcription_sessions:
-                worker_segments = session["worker"].snapshot()["segments"]
                 appended = session.get("appended", 0)
-                for index in range(appended, len(worker_segments)):
+                worker_segments = session["worker"].snapshot(
+                    segments_from=appended
+                )["segments"]
+                for index, segment in enumerate(worker_segments, start=appended):
                     try:
                         _append_transcription_segment(
                             session["path"],
-                            worker_segments[index],
+                            segment,
                             session.get("lrc_offset", 0),
                         )
                     except (OSError, ValueError) as exc:
                         append_error = f"Could not append transcript: {exc}"
                         break
                     if session["path"].suffix.lower() == ".lrc":
-                        seconds = worker_segments[index].get("start_seconds")
+                        seconds = segment.get("start_seconds")
                         if isinstance(seconds, (int, float)) and math.isfinite(seconds):
                             next_offset = session.get("lrc_offset", 0) + seconds + 8
                             path_key = session["path"].resolve()
@@ -7903,10 +8162,32 @@ if QtCore is not None:
                     break
             if append_error:
                 self.transcription_status.setText(append_error)
-            segments = [
-                segment
+            for session in self._transcription_sessions:
+                displayed = max(
+                    session["skip"], session.get("displayed", session["skip"])
+                )
+                worker = session["worker"]
+                new_segments = worker.snapshot(
+                    segments_from=displayed
+                )["segments"]
+                session["display_segments"].extend(new_segments)
+                session["displayed"] = displayed + len(new_segments)
+                session["worker"].discard_segments_before(
+                    session.get("appended", 0)
+                )
+            segments = _trim_transcription_display_segments(
+                self._transcription_sessions
+            )
+            self._transcription_sessions = [
+                session
                 for session in self._transcription_sessions
-                for segment in session["worker"].snapshot()["segments"][session["skip"]:]
+                if (
+                    session["worker"] is self._transcriber
+                    or session["worker"].is_running
+                    or session.get("appended", 0)
+                    < session["worker"].segment_count
+                    or session["display_segments"]
+                )
             ]
             if segments != self._segments:
                 self._segments = segments
@@ -7924,16 +8205,40 @@ if QtCore is not None:
         def _record_room_events(self, events):
             if not events or self._event_store is None:
                 return
-            batch = copy.deepcopy(events)
-            store = self._event_store
+            if not self._event_write_slots.acquire(blocking=False):
+                _count_memory_work(self, "room_event_writes_dropped_total")
+                logging.getLogger(__name__).warning(
+                    "Room event recording queue is full; dropping %d events.",
+                    len(events),
+                )
+                self.statusBar().showMessage(
+                    "Room event backlog full; some analytics events were dropped.",
+                    5000,
+                )
+                return
+            _count_memory_work(self, "room_event_writes_pending")
+            try:
+                batch = copy.deepcopy(events)
+                store = self._event_store
 
-            def write():
-                try:
-                    store.append(batch)
-                except Exception:
-                    logging.getLogger(__name__).exception("Room event recording failed.")
+                def write():
+                    try:
+                        store.append(batch)
+                    except Exception:
+                        logging.getLogger(__name__).exception(
+                            "Room event recording failed."
+                        )
 
-            self._event_executor.submit(write)
+                self._event_executor.submit(write).add_done_callback(
+                    lambda _future: self._room_event_write_finished()
+                )
+            except Exception:
+                self._room_event_write_finished()
+                raise
+
+        def _room_event_write_finished(self):
+            self._event_write_slots.release()
+            _count_memory_work(self, "room_event_writes_pending", -1)
 
         def _reload_analytics_rooms(self):
             previous = self.analytics_room.currentData()
@@ -8144,7 +8449,10 @@ if QtCore is not None:
                 self.statusBar().showMessage(f"Exported EDL to {path}.", 5000)
 
         def _load_archive_view(self):
-            self._run_archive_task(self._archive.load_archive, self._archive_view_loaded)
+            self._run_archive_task(
+                self._archive.load_archive_for_display,
+                self._archive_view_loaded,
+            )
 
         def _archive_view_loaded(self, result):
             self._saved_archive = result["archive"]
@@ -8157,10 +8465,13 @@ if QtCore is not None:
                     room_name = _saved_session_room_label(session)
                     label = (
                         f"{platform.title()} · {room_name} · "
-                        f"{len(session['messages'])} messages"
+                        f"{session['message_count']} messages"
                     )
                 else:
-                    label = f"{session['started_at']} · {len(session['messages'])} messages"
+                    label = (
+                        f"{session['started_at']} · "
+                        f"{session['message_count']} messages"
+                    )
                 self.archive_sessions.addItem(
                     label,
                     session["session_id"],
@@ -8221,7 +8532,7 @@ if QtCore is not None:
                     self.archive_sessions.setItemText(
                         index,
                         f"{session.get('platform', '').title()} · {display_name} · "
-                        f"{len(session['messages'])} messages",
+                        f"{session.get('message_count', len(session['messages']))} messages",
                     )
             finally:
                 self.archive_sessions.blockSignals(False)

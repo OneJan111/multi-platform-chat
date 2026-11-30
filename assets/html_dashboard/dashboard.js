@@ -13,6 +13,8 @@ try {
 }
 let state, initialized = false, lastSpeech = 0, lastNotice = 0, audioEnabled = false;
 let archives = [], lastChat = "", lastMonitor = "", lastRooms = "", lastObs = "", lastModeration = "";
+let lastChatErrors = "";
+const notifiedCaptchaRooms = new Set();
 const observedJobs = new Set(), jobHandlers = new Map();
 const speechQueue = [];
 let speaking = null;
@@ -178,6 +180,56 @@ async function saveSettings(values) {
   Object.assign(state.settings, values);
 }
 // ── Chat rooms (desktop: one selected room per site, plus show / send checkboxes) ─────────────
+function isBilibiliVerificationError(error) {
+  return /-352\b|captcha|验证码/i.test(String(error || ""));
+}
+function chatDiagnostics() {
+  const rooms = sites.map(site => {
+    const room = state.targets.find(target => target.id === state.rooms[site]);
+    if (!room) return {text:`${labels[site]}: ${t("No room selected")}`, error:false};
+    const status = state.statuses[room.id] || {};
+    return {
+      text:`${labels[site]} · ${roomName(room)}: ${t(status.connection || "Connecting")}`
+        + (status.error ? ` — ${status.error}` : ""),
+      error:Boolean(status.error),
+    };
+  });
+  const captchaWarnings = state.targets
+    .filter(room => room.platform === "bilibili"
+      && isBilibiliVerificationError(state.statuses[room.id]?.error))
+    .map(room => ({
+      id:room.id,
+      message:t("Bilibili browser verification may be required for {room}. Open the room in Bilibili and complete any CAPTCHA to restore chat.",
+        {room:roomName(room)}),
+    }));
+  const errors = (state.errors || []).slice(-3)
+    .map(error => String(error.message || "")).filter(Boolean);
+  return {rooms, errors, captchaWarnings};
+}
+function renderChatDiagnostics() {
+  const diagnostics = chatDiagnostics();
+  $("chat-room-status").replaceChildren(...diagnostics.rooms.map(status =>
+    node("p", status.text, status.error ? "warning" : "")));
+  const errorSignature = JSON.stringify([diagnostics.captchaWarnings, diagnostics.errors]);
+  if (errorSignature !== lastChatErrors) {
+    lastChatErrors = errorSignature;
+    $("chat-errors").replaceChildren(
+      ...diagnostics.captchaWarnings.map(warning => node("p", warning.message, "alert error")),
+      ...diagnostics.errors.map(message => node("p", message, "alert error")));
+  }
+  const activeCaptchaRooms = new Set(diagnostics.captchaWarnings.map(warning => warning.id));
+  for (const id of notifiedCaptchaRooms) {
+    if (!activeCaptchaRooms.has(id)) notifiedCaptchaRooms.delete(id);
+  }
+  for (const warning of diagnostics.captchaWarnings) {
+    if (notifiedCaptchaRooms.has(warning.id)) continue;
+    notifiedCaptchaRooms.add(warning.id);
+    alertMessage(warning.message, true);
+    if ("Notification" in window && Notification.permission === "granted") {
+      new Notification(t("Bilibili verification may be required"), {body:warning.message});
+    }
+  }
+}
 function refreshRooms() {
   const signature = JSON.stringify([state.targets, state.targets.map(roomName), state.rooms,
     state.settings.visible_sites, state.settings.send_sites]);
@@ -811,7 +863,7 @@ function renderState() {
   }
   // Another browser tab may have switched the interface language.
   if (!pendingLanguage && state.settings.ui_language !== language) applyLanguage(state.settings.ui_language);
-  refreshRooms(); renderChat(); renderMonitor(); renderLogins(); renderModeration(); renderObs(); renderTranscript(); processJobs();
+  refreshRooms(); renderChatDiagnostics(); renderChat(); renderMonitor(); renderLogins(); renderModeration(); renderObs(); renderTranscript(); processJobs();
   renderTranslationProvider();
   $("event-recording-status").textContent = state.event_recording.error
     ? t("Room event recording failed: {error}", {error:state.event_recording.error})

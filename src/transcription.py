@@ -11,6 +11,7 @@ import time
 from collections import deque
 from datetime import datetime
 from importlib.metadata import PackageNotFoundError, distribution
+from itertools import islice
 from pathlib import Path
 from typing import Callable
 
@@ -192,6 +193,7 @@ class LiveTranscriber:
         self._status = "idle"
         self._error = ""
         self._segments: deque[dict] = deque()
+        self._segment_offset = 0
 
     def configure_translation(self, enabled: bool, target_language: str) -> None:
         """Update shared translation settings while this session is transcribing."""
@@ -206,13 +208,34 @@ class LiveTranscriber:
                 "resolving_stream", "loading_model", "connecting", "listening", "stopping",
             }
 
-    def snapshot(self) -> dict:
+    def snapshot(
+        self, *, include_segments: bool = True, segments_from: int = 0
+    ) -> dict:
         with self._lock:
             return {
                 "status": self._status,
                 "error": self._error,
-                "segments": list(self._segments),
+                "segments": (
+                    list(islice(
+                        self._segments,
+                        max(0, segments_from - self._segment_offset),
+                        None,
+                    ))
+                    if include_segments else []
+                ),
             }
+
+    @property
+    def segment_count(self) -> int:
+        with self._lock:
+            return self._segment_offset + len(self._segments)
+
+    def discard_segments_before(self, index: int) -> None:
+        with self._lock:
+            end = min(max(0, index), self._segment_offset + len(self._segments))
+            while self._segment_offset < end:
+                self._segments.popleft()
+                self._segment_offset += 1
 
     def start(self) -> None:
         with self._lock:

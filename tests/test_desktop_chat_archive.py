@@ -3,7 +3,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from desktop_app import DesktopChatArchive, _saved_session_room_label
+from desktop_app import (
+    DesktopChatArchive,
+    _saved_session_room_label,
+    _trim_archive_messages_for_display,
+)
 
 
 class DesktopChatArchiveTests(unittest.TestCase):
@@ -100,6 +104,50 @@ class DesktopChatArchiveTests(unittest.TestCase):
             ),
             "101",
         )
+
+    def test_archive_display_keeps_only_recent_messages_and_original_count(self):
+        archive = {
+            "sessions": [
+                {
+                    "messages": [
+                        {"text": str(index)} for index in range(600)
+                    ],
+                },
+            ],
+        }
+
+        _trim_archive_messages_for_display(archive)
+
+        session = archive["sessions"][0]
+        self.assertEqual(session["message_count"], 600)
+        self.assertEqual(len(session["messages"]), 500)
+        self.assertEqual(session["messages"][0]["text"], "100")
+        self.assertEqual(session["messages"][-1]["text"], "599")
+
+    def test_display_load_trims_per_room_without_truncating_saved_history(self):
+        messages = [
+            {
+                "timestamp": str(index),
+                "platform": "bilibili",
+                "author": "viewer",
+                "text": str(index),
+            }
+            for index in range(600)
+        ]
+        self.assertTrue(self.archive.save_snapshot(
+            "bilibili:101",
+            messages,
+            platform="bilibili",
+            room_id="101",
+        )["ok"])
+
+        displayed = self.archive.load_archive_for_display()["archive"]["sessions"][0]
+        saved = self.archive.load_archive()["archive"]["sessions"][0]
+
+        self.assertEqual(displayed["message_count"], 600)
+        self.assertEqual(len(displayed["messages"]), 500)
+        self.assertEqual(displayed["messages"][0]["text"], "100")
+        self.assertEqual(len(saved["messages"]), 600)
 
     def test_existing_combined_archive_is_migrated_on_save(self):
         legacy = {

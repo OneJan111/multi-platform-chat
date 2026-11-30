@@ -16,6 +16,16 @@ from src.bilibili import (
 
 
 class BilibiliSendTests(unittest.TestCase):
+    def test_metadata_cache_evicts_oldest_entry(self):
+        cache = bili.OrderedDict()
+        with patch.object(bili, "_MAX_METADATA_CACHE_ENTRIES", 2):
+            bili._remember_metadata(cache, "first", 1)
+            bili._remember_metadata(cache, "second", 2)
+            bili._remember_metadata(cache, "first", 3)
+            bili._remember_metadata(cache, "third", 4)
+
+        self.assertEqual(list(cache.items()), [("first", 3), ("third", 4)])
+
     def test_reply_target_is_included_in_danmaku_text(self):
         for extra in ({"reply_mid": 42, "reply_uname": "观众"},
                       json.dumps({"reply_mid": 42, "reply_uname": "观众"})):
@@ -353,6 +363,24 @@ class BilibiliSendTests(unittest.TestCase):
 
         self.assertEqual(first_key, second_key)
         sleep.assert_called_once_with(bili._BILI_SEND_INTERVAL)
+
+    def test_send_reservation_prunes_expired_keys_but_keeps_active_cooldowns(self):
+        key = ("42", "123")
+        with patch.object(bili, "_cookie_values", return_value=("session", "", "", "42")), \
+                patch.object(bili.time, "monotonic", return_value=10.0), \
+                patch.object(bili.time, "sleep") as sleep, \
+                patch.dict(
+                    bili._bili_next_send_at,
+                    {("old-user", "old-room"): 1.0, key: 15.0},
+                    clear=True,
+                ):
+            result = bili._wait_for_bili_send_slot("123")
+            remaining = dict(bili._bili_next_send_at)
+
+        self.assertEqual(result, key)
+        self.assertNotIn(("old-user", "old-room"), remaining)
+        self.assertEqual(remaining[key], 15.0 + bili._BILI_SEND_INTERVAL)
+        sleep.assert_called_once_with(5.0)
 
     def test_rate_limit_error_is_short_and_starts_cooldown(self):
         class RateLimitError(Exception):
@@ -699,6 +727,44 @@ class MissEvanMembershipTests(unittest.TestCase):
 
 
 class BilibiliEmoticonTests(unittest.TestCase):
+    def test_verification_errors_are_actionable_and_not_retried(self):
+        for code in (-352, -412):
+            with self.subTest(code=code):
+                error = RuntimeError(f"Bilibili API error {code}")
+                error.code = code
+                with patch.object(bili, "BILIBILI_LIB_OK", True), \
+                        patch.object(bili, "fetch_upower_emotes", return_value=([], "")), \
+                        patch.object(bili, "has_login_credentials", return_value=True), \
+                        patch.object(bili, "_credential"), \
+                        patch.object(bili.live, "LiveRoom"), \
+                        patch.object(bili, "_run", side_effect=error) as run, \
+                        patch.object(bili.time, "sleep") as sleep:
+                    packs, message = bili.get_emoticons("1764823434")
+
+                self.assertEqual(packs, [])
+                self.assertIn("CAPTCHA", message)
+                self.assertIn("may", message)
+                self.assertIn("browser", message)
+                self.assertEqual(run.call_count, 1)
+                sleep.assert_not_called()
+
+    def test_other_api_errors_are_not_mislabeled_as_server_errors(self):
+        for code in (-101, -500):
+            with self.subTest(code=code):
+                error = RuntimeError(f"Bilibili API error {code}")
+                error.code = code
+                with patch.object(bili, "BILIBILI_LIB_OK", True), \
+                        patch.object(bili, "fetch_upower_emotes", return_value=([], "")), \
+                        patch.object(bili, "has_login_credentials", return_value=True), \
+                        patch.object(bili, "_credential"), \
+                        patch.object(bili.live, "LiveRoom"), \
+                        patch.object(bili, "_run", side_effect=error) as run, \
+                        patch.object(bili.time, "sleep"):
+                    _, message = bili.get_emoticons("1764823434")
+
+                self.assertEqual(message, bili._EMOTE_SERVER_ERR if code == -500 else str(error))
+                self.assertEqual(run.call_count, 2)
+
     def test_room_upower_pack_kept_when_another_streamers_is_listed(self):
         from unittest import mock
         from src import bilibili as b

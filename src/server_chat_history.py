@@ -1,18 +1,25 @@
 """In-memory chat history shared by Streamlit sessions in one server process."""
 from __future__ import annotations
 
+import logging
 import threading
 import time
-import logging
+from collections import OrderedDict
 
 from src import bilibili as bili
 from src import missevan as me
 from src import youtube as yt
 from src import youtube_web as ytw
-from src.config import SIMPLE_CHAT_POLL_INTERVAL, SIMPLE_STATUS_POLL_INTERVAL
+from src.config import (
+    MAX_CHAT_DISPLAY,
+    SIMPLE_CHAT_POLL_INTERVAL,
+    SIMPLE_STATUS_POLL_INTERVAL,
+)
 from src.tts import is_gift, is_paid
 
 _LOGGER = logging.getLogger(__name__)
+_MAX_HISTORY_MESSAGES = max(1, MAX_CHAT_DISPLAY)
+_MAX_SEEN_MESSAGE_IDS = 4000
 
 
 class ServerChatHistory:
@@ -21,7 +28,7 @@ class ServerChatHistory:
         self._chat: list[dict] = []
         self._gifts: list[dict] = []
         self._profit_totals: dict[str, float] = {}
-        self._message_ids: set[str] = set()
+        self._message_ids: OrderedDict[str, None] = OrderedDict()
 
     def append(self, msg: dict, *, is_gift: bool) -> bool:
         message_id = msg.get("id")
@@ -29,9 +36,14 @@ class ServerChatHistory:
         with self._lock:
             if dedupe_key and dedupe_key in self._message_ids:
                 return False
+            messages = self._gifts if is_gift else self._chat
+            if len(messages) >= _MAX_HISTORY_MESSAGES:
+                messages.pop(0)
+            messages.append(msg)
             if dedupe_key:
-                self._message_ids.add(dedupe_key)
-            (self._gifts if is_gift else self._chat).append(msg)
+                self._message_ids[dedupe_key] = None
+                while len(self._message_ids) > _MAX_SEEN_MESSAGE_IDS:
+                    self._message_ids.popitem(last=False)
             if is_gift:
                 self._record_profit(msg)
         return True

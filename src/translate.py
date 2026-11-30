@@ -27,6 +27,8 @@ from src import openai_compatible_translate
 log = logging.getLogger(__name__)
 _RETRY_AFTER = 60.0  # seconds before retrying a failed translation
 _MAX_CACHE = 3000
+_MAX_PENDING = 3000
+_MAX_FAILED = 3000
 _INDEX_TIMEOUT = 30.0
 _INDEX_RETRY_AFTER = 60.0
 _TARGET_NAMES = {
@@ -173,6 +175,8 @@ def _worker(keys: list[tuple[str, str]]) -> None:
             now = time.time()
             for key in keys:
                 _failed[key] = now
+            while len(_failed) > _MAX_FAILED:
+                del _failed[next(iter(_failed))]
         log.exception("Translation failed using the configured translation provider.")
     finally:
         with _lock:
@@ -208,6 +212,7 @@ def prefetch(texts: list[str], target: str, wait: float = 0.0) -> None:
     keys = list(dict.fromkeys(((t or "").strip(), target) for t in texts if (t or "").strip()))
     with _lock:
         todo = [k for k in keys if _needs_fetch(k)]
+        todo = todo[:max(0, _MAX_PENDING - len(_pending))]
         _pending.update(todo)
     batch: list[tuple[str, str]] = []
     chars = 0
@@ -294,6 +299,8 @@ class TranslationClient:
         except ValueError as exc:
             with self._lock:
                 self._failed[key] = time.monotonic()
+                while len(self._failed) > _MAX_FAILED:
+                    del self._failed[next(iter(self._failed))]
             self.on_error(str(exc))
         finally:
             with self._lock:
@@ -312,6 +319,8 @@ class TranslationClient:
                 key = (text, target)
                 if key not in self._cache and time.monotonic() - self._failed.get(key, -_RETRY_AFTER) >= _RETRY_AFTER:
                     if key not in self._pending:
+                        if len(self._pending) >= _MAX_PENDING:
+                            continue
                         self._pending[key] = _pool.submit(self._worker, key)
                     futures.append(self._pending[key])
         deadline = time.monotonic() + wait

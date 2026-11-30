@@ -14,7 +14,7 @@ import re
 import sys
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from typing import Optional
 
 import requests
@@ -36,6 +36,15 @@ from src.config import (
 )
 
 log = logging.getLogger(__name__)
+_MAX_METADATA_CACHE_ENTRIES = 500
+_metadata_cache_lock = threading.Lock()
+
+
+def _remember_metadata(cache: OrderedDict, key, value) -> None:
+    cache.pop(key, None)
+    cache[key] = value
+    while len(cache) > _MAX_METADATA_CACHE_ENTRIES:
+        cache.popitem(last=False)
 
 try:
     from bilibili_api import Credential, live, user
@@ -116,6 +125,12 @@ def _wait_for_bili_send_slot(room_id: str) -> tuple[str, str]:
     key = (identity, str(room_id))
     with _bili_send_lock:
         now = time.monotonic()
+        expired = [
+            send_key for send_key, send_at in _bili_next_send_at.items()
+            if send_at <= now
+        ]
+        for send_key in expired:
+            del _bili_next_send_at[send_key]
         send_at = _bili_next_send_at.get(key, now)
         _bili_next_send_at[key] = max(now, send_at) + _BILI_SEND_INTERVAL
     delay = send_at - now
@@ -912,6 +927,11 @@ def send_danmaku(room_id: str, message: str) -> tuple[bool, str]:
 
 
 _EMOTE_SERVER_ERR = "Bilibili's emote server returned an error. Try 🔄 Refresh in a moment."
+_EMOTE_VERIFICATION_ERR = (
+    "Bilibili blocked the emote request and may require browser verification (CAPTCHA). "
+    "Open the room in your browser and complete any verification, then reload emotes. "
+    "Re-import cookies if needed."
+)
 
 
 def get_emoticons(room_id: str) -> tuple[list[dict], str]:
@@ -920,6 +940,7 @@ def get_emoticons(room_id: str) -> tuple[list[dict], str]:
     Each pack: {"name", "type", "emotes": [{"name", "unique", "url", "locked", "hint"}]}.
     `unique` is what send_emoticon posts; `locked` emotes need e.g. a fan medal, a guard or 充电.
     Without a login only the 充电 pack is listed (all locked), with the login error.
+    Risk-control responses ask for browser verification instead of retrying automatically.
     """
     if not BILIBILI_LIB_OK:
         return [], "bilibili-api-python is not installed."
@@ -932,10 +953,15 @@ def get_emoticons(room_id: str) -> tuple[list[dict], str]:
             resp = _run(room.get_emoticons())
             break
         except Exception as exc:
+            code = getattr(exc, "code", None)
+            if code in (-352, -412):
+                log.warning("Bilibili emote request blocked for room %s (code %s)", room_id, code)
+                return upower, _EMOTE_VERIFICATION_ERR
             if attempt:
-                if getattr(exc, "code", None) is not None:
-                    print(f"[bilibili] get_emoticons failed: {exc}")
-                    return upower, _EMOTE_SERVER_ERR
+                if code is not None:
+                    log.warning("Bilibili emote request failed for room %s (code %s)", room_id, code)
+                    if code == -500:
+                        return upower, _EMOTE_SERVER_ERR
                 return upower, str(exc) or type(exc).__name__
             time.sleep(1)
     packs = parse_emoticons(resp)
@@ -972,13 +998,15 @@ def garb_name(p: dict) -> str:
     return p.get("name") or ""
 
 
-_garb_owner_cache: dict[str, set[int]] = {}
+_garb_owner_cache: OrderedDict[str, set[int]] = OrderedDict()
 
 
 def _garb_owners(name: str) -> set[int]:
     """UIDs of the streamers whose 装扮 shop items match `name` (from the items' `fan_mid`)."""
-    if name in _garb_owner_cache:
-        return _garb_owner_cache[name]
+    with _metadata_cache_lock:
+        if name in _garb_owner_cache:
+            _garb_owner_cache.move_to_end(name)
+            return _garb_owner_cache[name]
     owners: set[int] = set()
     try:
         resp = requests.get(BILIBILI_GARB_SEARCH_URL,
@@ -993,7 +1021,8 @@ def _garb_owners(name: str) -> set[int]:
         mid = str((it.get("properties") or {}).get("fan_mid") or "")
         if mid.isdigit() and item_name and (key in item_name or item_name in key):
             owners.add(int(mid))
-    _garb_owner_cache[name] = owners
+    with _metadata_cache_lock:
+        _remember_metadata(_garb_owner_cache, name, owners)
     return owners
 
 
@@ -1014,20 +1043,24 @@ def garb_packs_owned_by(uid: int, packs: list[dict]) -> set[str]:
     return {n for n, mids in _garb_owner_map(packs).items() if uid in mids}
 
 
-_up_names: dict[int, str] = {}
+_up_names: OrderedDict[int, str] = OrderedDict()
 
 
 def _up_name(uid: int) -> str:
     """A Bilibili user's name; "" if it couldn't be fetched."""
-    if uid not in _up_names:
-        try:
-            resp = requests.get(BILIBILI_MASTER_INFO_URL,
-                                params={"uid": uid}, timeout=5, headers={"User-Agent": _BROWSER_UA})
-            name = str(((resp.json().get("data") or {}).get("info") or {}).get("uname") or "")
-        except (requests.RequestException, ValueError, AttributeError):
-            return ""  # not cached: retry on the next refresh
-        _up_names[uid] = name
-    return _up_names[uid]
+    with _metadata_cache_lock:
+        if uid in _up_names:
+            _up_names.move_to_end(uid)
+            return _up_names[uid]
+    try:
+        resp = requests.get(BILIBILI_MASTER_INFO_URL,
+                            params={"uid": uid}, timeout=5, headers={"User-Agent": _BROWSER_UA})
+        name = str(((resp.json().get("data") or {}).get("info") or {}).get("uname") or "")
+    except (requests.RequestException, ValueError, AttributeError):
+        return ""  # not cached: retry on the next refresh
+    with _metadata_cache_lock:
+        _remember_metadata(_up_names, uid, name)
+    return name
 
 
 def label_garb_packs(packs: list[dict]) -> None:
@@ -1069,32 +1102,41 @@ def rank_packs(packs: list[dict], uid: int = 0, uname: str = "", owned_garb: set
     return sorted(packs, key=rank)
 
 
-_room_uids: dict[str, int] = {}
-_room_names: dict[str, str] = {}
+_room_uids: OrderedDict[str, int] = OrderedDict()
+_room_names: OrderedDict[str, str] = OrderedDict()
 
 
 def _room_owner(room_id: str) -> tuple[int, str]:
     """(uid, uname) of the room's streamer; (0, "") if unknown."""
     rid = str(room_id)
-    if rid not in _room_names:
+    with _metadata_cache_lock:
+        room_known = rid in _room_names
+        if room_known:
+            _room_names.move_to_end(rid)
+    if not room_known:
         try:
             resp = requests.get(BILIBILI_ANCHOR_INFO_URL,
                                 params={"roomid": rid}, timeout=5, headers={"User-Agent": _BROWSER_UA})
             info = (resp.json().get("data") or {}).get("info") or {}
             if info.get("uid"):
-                _room_uids.setdefault(rid, int(info["uid"]))
-                _room_names[rid] = str(info.get("uname") or "")
+                with _metadata_cache_lock:
+                    _remember_metadata(_room_uids, rid, int(info["uid"]))
+                    _remember_metadata(_room_names, rid, str(info.get("uname") or ""))
         except (requests.RequestException, ValueError, AttributeError, TypeError):
             pass
-    return _room_owner_uid(rid), _room_names.get(rid, "")
+    with _metadata_cache_lock:
+        room_name = _room_names.get(rid, "")
+    return _room_owner_uid(rid), room_name
 _BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
                "Chrome/126.0 Safari/537.36")
 
 
 def _room_owner_uid(room_id: str) -> int:
     rid = str(room_id)
-    if rid in _room_uids:
-        return _room_uids[rid]
+    with _metadata_cache_lock:
+        if rid in _room_uids:
+            _room_uids.move_to_end(rid)
+            return _room_uids[rid]
     uid = 0
     try:
         resp = requests.get(BILIBILI_ROOM_INFO_URL,
@@ -1109,7 +1151,8 @@ def _room_owner_uid(room_id: str) -> int:
         except Exception:
             pass
     if uid:
-        _room_uids[rid] = uid
+        with _metadata_cache_lock:
+            _remember_metadata(_room_uids, rid, uid)
     return uid
 
 

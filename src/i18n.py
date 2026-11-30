@@ -327,6 +327,10 @@ OBS に何も表示されない場合は、ダッシュボードのプログラ�
     "Bilibili's emote server returned an error. Try 🔄 Refresh in a moment.": (
         "B站表情包接口返回服务器错误，请稍后点击 🔄 刷新重试。",
         "Bilibili のスタンプ API がサーバーエラーを返しました。少し待ってから 🔄 更新してください。"),
+    "Bilibili blocked the emote request and may require browser verification (CAPTCHA). Open the room in your browser and complete any verification, then reload emotes. Re-import cookies if needed.": (
+        "B站拦截了表情请求，可能需要浏览器验证（验证码）。请在浏览器中打开直播间并完成验证，然后重新加载表情。必要时请重新导入 Cookie。",
+        "Bilibili がスタンプリクエストをブロックしました。ブラウザー認証（CAPTCHA）が必要な可能性があります。ブラウザーでルームを開いて認証を完了し、スタンプを再読み込みしてください。必要に応じて Cookie を再インポートしてください。",
+    ),
     "Only YouTube stamps — not sent to {site}.": ("只有 YouTube 表情包——未发送到 {site}。", "YouTube スタンプのみのため、{site} には送信しませんでした。"),
     "Not logged in to Bilibili — import cookies in the 🍪 Cookies tab.": (
         "未登录 B站——请在 🍪 Cookies 标签页导入 Cookie。", "Bilibili に未ログインです。🍪 Cookies タブで Cookie を読み込んでください。"),
@@ -1095,6 +1099,11 @@ OBS に何も表示されない場合は、ダッシュボードのプログラ�
     ),
     "Chat rooms (one per site):": ("聊天房间（每个网站一个）：", "チャットルーム（サイトごとに 1 つ）："),
     "No room selected": ("未选择房间", "ルーム未選択"),
+    "Bilibili browser verification may be required for {room}. Open the room in Bilibili and complete any CAPTCHA to restore chat.": (
+        "Bilibili 房间 {room} 可能需要浏览器验证。请在 Bilibili 中打开该房间并完成验证码，以恢复聊天。",
+        "Bilibili の {room} ではブラウザー認証が必要な可能性があります。Bilibili でルームを開き、CAPTCHA を完了するとチャットが再開します。",
+    ),
+    "Bilibili verification may be required": ("Bilibili 可能需要验证", "Bilibili の認証が必要な可能性があります"),
     "Chat": ("聊天", "チャット"),
     "Show this room in the Chat tab": ("在聊天标签页显示此房间", "このルームをチャットタブに表示"),
     "Unable to save emote group expansion settings.": (

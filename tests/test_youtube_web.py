@@ -5,6 +5,16 @@ from src.youtube_web import _parse_action
 
 
 class YouTubeWebChatTests(unittest.TestCase):
+    def test_video_state_cache_evicts_oldest_video(self):
+        from src import youtube_web as w
+
+        cache = w.OrderedDict()
+        with patch.object(w, "_MAX_VIDEO_CACHES", 2):
+            for video_id in ("first", "second", "third"):
+                w._remember_video_entry(cache, video_id, video_id)
+
+        self.assertEqual(list(cache), ["second", "third"])
+
     def test_send_uses_selected_channel_for_chat_page_and_message(self):
         from src import user_login, youtube_web as w
 
@@ -332,8 +342,8 @@ class YouTubeWebChatTests(unittest.TestCase):
         response = Mock(text="chat page")
         session = Mock()
         session.get.return_value = response
-        w._picker_fetched.discard("cache-vid-1")
-        w._picker_fetched.discard("cache-vid-2")
+        w._picker_fetched.pop("cache-vid-1", None)
+        w._picker_fetched.pop("cache-vid-2", None)
         with (patch.object(w, "has_login", return_value=True),
               patch.object(w, "login_cookies", return_value={}),
               patch.object(w, "_auth_session", return_value=session),

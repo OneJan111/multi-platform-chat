@@ -5,15 +5,24 @@ import html
 import logging
 import threading
 import time
+from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Callable
 
 _LOGGER = logging.getLogger(__name__)
 _LOCK = threading.Lock()
+_MAX_FAILURES = 500
 _CACHE: dict[str, str] = {}
 _PENDING: dict[str, Future[str]] = {}
-_FAILURES: dict[str, float] = {}
+_FAILURES: OrderedDict[str, float] = OrderedDict()
 _EXECUTOR: ThreadPoolExecutor | None = None
+
+
+def _remember_failure(uid: str, failed_at: float) -> None:
+    _FAILURES.pop(uid, None)
+    _FAILURES[uid] = failed_at
+    while len(_FAILURES) > _MAX_FAILURES:
+        _FAILURES.popitem(last=False)
 
 
 def message_avatar_url(
@@ -49,7 +58,7 @@ def message_avatar_url(
                 _CACHE[pending_uid] = avatar
                 _FAILURES.pop(pending_uid, None)
             else:
-                _FAILURES[pending_uid] = now
+                _remember_failure(pending_uid, now)
 
         avatar = _CACHE.get(uid)
         if avatar:

@@ -25,7 +25,7 @@ class IncrementalFeedTests(unittest.TestCase):
             _bilibili_avatar_cache={},
             _chat_image_cache={},
             _ui_language="en",
-            _thanked_ids=set(),
+            _thanked_ids=desktop_app.OrderedDict(),
             show_reading=Mock(),
             _resize_feed_items=lambda view: (
                 desktop_app._DesktopWindow._resize_feed_items(self.window, view)
@@ -115,6 +115,20 @@ class IncrementalFeedTests(unittest.TestCase):
                 self.assertIn(desktop_app._chat_image_dimensions(data, 26), text)
                 self.assertIn(desktop_app._chat_image_dimensions(data, 96), text)
 
+    def test_emote_picker_preview_pixmap_is_decoded_at_bounded_size(self):
+        image = desktop_app.QtGui.QImage(
+            800, 400, desktop_app.QtGui.QImage.Format.Format_ARGB32
+        )
+        image.fill(desktop_app.QtCore.Qt.GlobalColor.red)
+        buffer = desktop_app.QtCore.QBuffer()
+        buffer.open(desktop_app.QtCore.QIODevice.OpenModeFlag.WriteOnly)
+        image.save(buffer, "PNG")
+
+        pixmap = desktop_app._chat_preview_pixmap(bytes(buffer.data()), 170)
+
+        self.assertIsNotNone(pixmap)
+        self.assertEqual((pixmap.width(), pixmap.height()), (170, 85))
+
     def test_unchanged_and_appended_messages_preserve_widget_and_selection(self):
         first = self.message(1)
         self.render([first])
@@ -156,7 +170,7 @@ class IncrementalFeedTests(unittest.TestCase):
             ["2", "1"],
         )
         row = self.chat.itemWidget(self.chat.item(0))
-        self.window._thanked_ids.add("2")
+        self.window._thanked_ids["2"] = None
         self.render([second, first])
         self.assertIsNot(self.chat.itemWidget(self.chat.item(0)), row)
         self.assertIn(

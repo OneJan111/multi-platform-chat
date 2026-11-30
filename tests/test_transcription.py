@@ -395,6 +395,50 @@ class TranscriptionWorkerTests(unittest.TestCase):
 
         self.assertEqual(len(session.snapshot()["segments"]), 300)
 
+    def test_snapshot_can_skip_prior_segments_or_omit_them(self):
+        session = transcription.LiveTranscriber(
+            platform="youtube",
+            source_id="video-id",
+            source_resolver=lambda: "https://example.test/live.m3u8",
+            target_language="en",
+            ffmpeg_path="ffmpeg",
+        )
+        for index in range(3):
+            session._append_segment({"original": str(index)})
+
+        self.assertEqual(session.segment_count, 3)
+        self.assertEqual(
+            session.snapshot(segments_from=2)["segments"],
+            [{"original": "2"}],
+        )
+        self.assertEqual(
+            session.snapshot(include_segments=False)["segments"],
+            [],
+        )
+
+    def test_discarded_segments_advance_offset_without_changing_total_count(self):
+        session = transcription.LiveTranscriber(
+            platform="youtube",
+            source_id="video-id",
+            source_resolver=lambda: "https://example.test/live.m3u8",
+            target_language="en",
+            ffmpeg_path="ffmpeg",
+        )
+        for index in range(4):
+            session._append_segment({"original": str(index)})
+
+        session.discard_segments_before(2)
+
+        self.assertEqual(session.segment_count, 4)
+        self.assertEqual(
+            session.snapshot()["segments"],
+            [{"original": "2"}, {"original": "3"}],
+        )
+        self.assertEqual(
+            session.snapshot(segments_from=1)["segments"],
+            [{"original": "2"}, {"original": "3"}],
+        )
+
     def test_faster_whisper_decodes_wav_with_supported_pyav(self):
         from faster_whisper.audio import decode_audio
 

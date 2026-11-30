@@ -41,9 +41,20 @@ _session.headers.update({"User-Agent": _UA, "Accept-Language": "en-US,en;q=0.9"}
 _session.cookies.set("SOCS", "CAI", domain=".youtube.com")
 
 _lock = threading.Lock()
-_client_version: dict[str, str] = {}  # video_id -> innertube client version
-_seen: dict[str, OrderedDict] = {}  # video_id -> recently returned message ids (dedupe)
+_client_version: OrderedDict[str, str] = OrderedDict()  # video_id -> innertube client version
+_seen: OrderedDict[str, OrderedDict] = OrderedDict()  # video_id -> recently returned message ids
 _MAX_SEEN = 2000
+_MAX_VIDEO_CACHES = 64
+
+
+def _remember_video_entry(cache: OrderedDict, video_id: str, value):
+    cache.pop(video_id, None)
+    cache[video_id] = value
+    evicted = []
+    while len(cache) > _MAX_VIDEO_CACHES:
+        old_video_id, _ = cache.popitem(last=False)
+        evicted.append(old_video_id)
+    return evicted
 
 
 class ChatUnavailable(Exception):
@@ -97,8 +108,8 @@ def _custom_emotes(obj: dict) -> dict[str, str]:
 
 
 _emoji_lock = threading.Lock()
-_channel_emojis: dict[str, OrderedDict] = {}  # video_id -> emojiId -> emoji entry (this channel's stamps)
-_picker_fetched: set[str] = set()  # video_ids whose logged-in picker has been read
+_channel_emojis: OrderedDict[str, OrderedDict] = OrderedDict()  # video_id -> emojiId -> entry
+_picker_fetched: OrderedDict[str, None] = OrderedDict()
 _MAX_EMOJIS = 500
 _YT_CODE_RE = re.compile(r":_[^:\s]+:")
 
@@ -137,7 +148,12 @@ def _remember_emojis(video_id: str, node) -> None:
     if not found:
         return
     with _emoji_lock:
-        known = _channel_emojis.setdefault(video_id, OrderedDict())
+        known = _channel_emojis.get(video_id)
+        if known is None:
+            known = OrderedDict()
+        evicted = _remember_video_entry(_channel_emojis, video_id, known)
+        for old_video_id in evicted:
+            _picker_fetched.pop(old_video_id, None)
         for emoji_id, entry in found.items():
             old = known.get(emoji_id)
             # Only the logged-in picker knows whether *you* can use a stamp; chat messages don't.
@@ -154,15 +170,19 @@ def channel_emojis(video_id: str, fetch: bool = False) -> list[dict]:
     Chat messages reveal the stamps people use; with `fetch` and a login, the chat window's emoji
     picker adds the full set once per video and marks the ones this account can't use (`locked`).
     """
-    if fetch and video_id and has_login() and video_id not in _picker_fetched:
-        try:
-            page = _auth_session(login_cookies()).get(
-                YOUTUBE_CHAT_PAGE_URL, params={"is_popout": 1, "v": video_id}, timeout=_TIMEOUT).text
-            _remember_emojis(video_id, _initial_data(page, "ytInitialData"))
-        except requests.RequestException:
-            pass
-        finally:
-            _picker_fetched.add(video_id)
+    if fetch and video_id:
+        with _emoji_lock:
+            should_fetch = video_id not in _picker_fetched
+        if should_fetch and has_login():
+            try:
+                page = _auth_session(login_cookies()).get(
+                    YOUTUBE_CHAT_PAGE_URL, params={"is_popout": 1, "v": video_id}, timeout=_TIMEOUT).text
+                _remember_emojis(video_id, _initial_data(page, "ytInitialData"))
+            except requests.RequestException:
+                pass
+            finally:
+                with _emoji_lock:
+                    _remember_video_entry(_picker_fetched, video_id, None)
     with _emoji_lock:
         return list(_channel_emojis.get(video_id, {}).values())
 
@@ -359,7 +379,7 @@ def _open(video_id: str) -> str:
         reason = _runs_text(contents.get("messageRenderer", {}).get("text", {}))
         raise ChatUnavailable(reason or "No live chat — the stream isn't live, has ended, or chat is disabled.")
     with _lock:
-        _client_version[video_id] = ver.group(1)
+        _remember_video_entry(_client_version, video_id, ver.group(1))
     # The header menu offers "Top chat" (filtered) and "Live chat" (everything); use the last one.
     menu = (
         renderer.get("header", {}).get("liveChatHeaderRenderer", {}).get("viewSelector", {})
@@ -395,10 +415,20 @@ def get_messages(video_id: str, continuation: str = "",
     doesn't hide messages from a dashboard reading the same stream.
     """
     try:
-        if not continuation or video_id not in _client_version:
+        with _lock:
+            client_version = _client_version.get(video_id)
+        if not continuation or client_version is None:
             continuation = _open(video_id)
+            with _lock:
+                client_version = _client_version.get(video_id)
+        else:
+            with _lock:
+                if video_id in _client_version:
+                    _client_version.move_to_end(video_id)
+        if client_version is None:
+            return [], continuation, 5000
         body = {
-            "context": {"client": {"clientName": "WEB", "clientVersion": _client_version[video_id]}},
+            "context": {"client": {"clientName": "WEB", "clientVersion": client_version}},
             "continuation": continuation,
         }
         resp = _session.post(YOUTUBE_GET_LIVE_CHAT_URL, params={"prettyPrint": "false"}, json=body, timeout=_TIMEOUT)
@@ -417,7 +447,8 @@ def get_messages(video_id: str, continuation: str = "",
     messages = []
     with _lock:
         if seen is None:
-            seen = _seen.setdefault(video_id, OrderedDict())
+            seen = _seen.get(video_id, OrderedDict())
+            _remember_video_entry(_seen, video_id, seen)
         for action in chat.get("actions", []):
             msg = _parse_action(action)
             if not msg or not msg["id"] or msg["id"] in seen:
@@ -744,7 +775,8 @@ def send_message(video_id: str, message: str) -> tuple[bool, str]:
         if '"LOGGED_IN":true' not in page:
             return False, "YouTube says these cookies are signed out — re-import them in the 🍪 Cookies tab."
         _remember_emojis(video_id, _initial_data(page, "ytInitialData"))
-        _picker_fetched.add(video_id)
+        with _emoji_lock:
+            _remember_video_entry(_picker_fetched, video_id, None)
         params = re.search(r'"sendLiveChatMessageEndpoint":\{"params":"([^"]+)"', page)
         if not params:
             data = _initial_data(page, "ytInitialData")

@@ -67,3 +67,114 @@ test("dashboard startup and event exports do not require a launch token", () => 
   assert.equal(source.includes("dashboard-token"), false);
   assert.equal(source.includes("X-Dashboard-Token"), false);
 });
+
+test("chat diagnostics show room connection state and recent backend errors", () => {
+  const diagnosticsSource = source.slice(source.indexOf("function isBilibiliVerificationError("),
+    source.indexOf("function renderChatDiagnostics()"));
+  const context = vm.createContext({
+    sites:["bilibili"], labels:{bilibili:"Bilibili"}, t:text => text,
+    roomName:room => room.target,
+    state:{
+      targets:[{id:"bilibili:1764823434",target:"1764823434"}],
+      rooms:{bilibili:"bilibili:1764823434"},
+      statuses:{"bilibili:1764823434":{connection:"Reconnecting",error:"socket timeout"}},
+      errors:[{message:"chat monitor failed"}],
+    },
+  });
+  vm.runInContext(diagnosticsSource, context);
+
+  const result = JSON.parse(JSON.stringify(context.chatDiagnostics()));
+  assert.deepEqual(result.rooms, [{
+    text:"Bilibili · 1764823434: Reconnecting — socket timeout",
+    error:true,
+  }]);
+  assert.deepEqual(result.errors, ["chat monitor failed"]);
+});
+
+test("chat diagnostics explain when a visible platform has no selected room", () => {
+  const diagnosticsSource = source.slice(source.indexOf("function isBilibiliVerificationError("),
+    source.indexOf("function renderChatDiagnostics()"));
+  const context = vm.createContext({
+    sites:["bilibili"], labels:{bilibili:"Bilibili"}, t:text => text,
+    roomName:room => room.target,
+    state:{targets:[], rooms:{bilibili:""}, statuses:{}, errors:[]},
+  });
+  vm.runInContext(diagnosticsSource, context);
+
+  assert.equal(context.chatDiagnostics().rooms[0].text, "Bilibili: No room selected");
+});
+
+test("chat diagnostics flag Bilibili anti-bot responses as possible verification challenges", () => {
+  const diagnosticsSource = source.slice(source.indexOf("function isBilibiliVerificationError("),
+    source.indexOf("function renderChatDiagnostics()"));
+  const context = vm.createContext({
+    sites:["bilibili"], labels:{bilibili:"Bilibili"}, t:(text, values = {}) =>
+      text.replace(/\{(\w+)\}/g, (match, name) => values[name] ?? match),
+    roomName:room => room.target,
+    state:{
+      targets:[
+        {id:"bilibili:1764823434", platform:"bilibili", target:"1764823434"},
+        {id:"bilibili:2", platform:"bilibili", target:"2"},
+        {id:"missevan:3", platform:"missevan", target:"3"},
+      ],
+      rooms:{bilibili:"bilibili:1764823434"},
+      statuses:{
+        "bilibili:1764823434":{error:"ResponseCodeException: -352"},
+        "bilibili:2":{error:"socket timeout"},
+        "missevan:3":{error:"CAPTCHA required"},
+      },
+      errors:[],
+    },
+  });
+  vm.runInContext(diagnosticsSource, context);
+
+  const result = JSON.parse(JSON.stringify(context.chatDiagnostics()));
+  assert.deepEqual(result.captchaWarnings, [{
+    id:"bilibili:1764823434",
+    message:"Bilibili browser verification may be required for 1764823434. Open the room in Bilibili and complete any CAPTCHA to restore chat.",
+  }]);
+});
+
+test("verification alerts are deduplicated until the room error clears", () => {
+  const diagnosticsSource = source.slice(source.indexOf("function isBilibiliVerificationError("),
+    source.indexOf("function refreshRooms()"));
+  const elements = Object.fromEntries(["chat-room-status", "chat-errors"].map(id => [id, {
+    children:[],
+    replaceChildren(...children) { this.children = children; },
+  }]));
+  const alerts = [], notifications = [];
+  function BrowserNotification(title, options) {
+    notifications.push({title, body:options.body});
+  }
+  BrowserNotification.permission = "granted";
+  const context = vm.createContext({
+    sites:["bilibili"], labels:{bilibili:"Bilibili"},
+    t:(text, values = {}) => text.replace(/\{(\w+)\}/g, (match, name) => values[name] ?? match),
+    roomName:room => room.target,
+    $:id => elements[id],
+    node:(tag, text, className) => ({tag, text, className}),
+    alertMessage:(text, error) => alerts.push({text, error}),
+    window:{Notification:true}, Notification:BrowserNotification,
+    notifiedCaptchaRooms:new Set(), lastChatErrors:"",
+    state:{
+      targets:[{id:"bilibili:1764823434", platform:"bilibili", target:"1764823434"}],
+      rooms:{bilibili:"bilibili:1764823434"},
+      statuses:{"bilibili:1764823434":{connection:"Reconnecting", error:"-352"}},
+      errors:[],
+    },
+  });
+  vm.runInContext(diagnosticsSource, context);
+
+  context.renderChatDiagnostics();
+  context.renderChatDiagnostics();
+  assert.equal(alerts.length, 1);
+  assert.equal(notifications.length, 1);
+  assert.equal(elements["chat-errors"].children[0].text.includes("CAPTCHA"), true);
+
+  context.state.statuses["bilibili:1764823434"].error = "";
+  context.renderChatDiagnostics();
+  context.state.statuses["bilibili:1764823434"].error = "-352";
+  context.renderChatDiagnostics();
+  assert.equal(alerts.length, 2);
+  assert.equal(notifications.length, 2);
+});

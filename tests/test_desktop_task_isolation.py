@@ -4,6 +4,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import desktop_app
@@ -120,6 +121,40 @@ class DesktopTaskIsolationTests(unittest.TestCase):
         callback.assert_called_once_with(b"audio")
         self.assertTrue(self.window._tts_task_slots.acquire(blocking=False))
         self.assertFalse(self.release.is_set())
+
+    def test_translation_submissions_are_bounded_and_release_slots(self):
+        status_bar = SimpleNamespace(showMessage=Mock())
+        window = SimpleNamespace(
+            _translation_task_slots=threading.BoundedSemaphore(1),
+            _run_task=Mock(),
+            statusBar=Mock(return_value=status_bar),
+        )
+        window._translation_task_finished = lambda: (
+            desktop_app._DesktopWindow._translation_task_finished(window)
+        )
+
+        desktop_app._DesktopWindow._run_translation_task(
+            window, lambda: "translated", Mock()
+        )
+        desktop_app._DesktopWindow._run_translation_task(
+            window, lambda: "queued", Mock()
+        )
+
+        window._run_task.assert_called_once()
+        status_bar.showMessage.assert_called_once()
+        self.assertEqual(
+            window._memory_work_counters["translation_tasks_pending"], 1
+        )
+        self.assertEqual(
+            window._memory_work_counters["translation_tasks_dropped_total"], 1
+        )
+
+        window._translation_task_finished()
+
+        self.assertEqual(
+            window._memory_work_counters["translation_tasks_pending"], 0
+        )
+        self.assertTrue(window._translation_task_slots.acquire(blocking=False))
 
     def test_archive_append_captures_room_metadata_before_submission(self):
         self.window._monitor_targets = [{

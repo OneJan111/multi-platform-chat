@@ -113,6 +113,16 @@ class DesktopTranscriptionSaveTests(unittest.TestCase):
                 "[00:00.00]first\n[00:08.00]second",
             )
 
+    def test_existing_lrc_offset_uses_latest_timestamp_without_assuming_order(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "transcript.lrc"
+            path.write_text(
+                "[00:30.00]first\n[00:02.00]second [01:00.50]latest",
+                encoding="utf-8",
+            )
+
+            self.assertEqual(_existing_lrc_offset(path), 68.5)
+
 
 if __name__ == "__main__":
     unittest.main()

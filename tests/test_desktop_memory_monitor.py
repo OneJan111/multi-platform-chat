@@ -79,6 +79,11 @@ class DesktopMemoryMonitorTests(unittest.TestCase):
             _audio_queue=[b"123", b"45"],
             _task_bridges=[object(), object()],
             _bilibili_avatar_cache={"42": "url"},
+            _bilibili_gift_events={"gift": 1.0},
+            _thanked_ids=desktop_app.OrderedDict.fromkeys(["gift"]),
+            _gift_catalogs={"one": {}},
+            _gift_catalog_pending={"two"},
+            _gift_catalog_failures={"three": 1.0},
             _bilibili_avatars_pending={"43"},
             _memory_work_counters={"feed_rows_reused_total": 100},
             _transcription_sessions=[],
@@ -103,9 +108,134 @@ class DesktopMemoryMonitorTests(unittest.TestCase):
         self.assertEqual(metrics["recording_count"], 1)
         self.assertEqual(metrics["task_callbacks_pending"], 2)
         self.assertEqual(metrics["bilibili_avatar_cache_entries"], 1)
+        self.assertEqual(metrics["bilibili_gift_event_ids"], 1)
+        self.assertEqual(metrics["desktop_thanked_ids"], 1)
+        self.assertEqual(metrics["gift_catalog_cache_entries"], 1)
+        self.assertEqual(metrics["gift_catalogs_pending"], 1)
+        self.assertEqual(metrics["gift_catalog_failures"], 1)
         self.assertEqual(metrics["bilibili_avatars_pending"], 1)
         self.assertEqual(metrics["feed_rows_reused_total"], 100)
         self.assertIn("tts_offline_normal_pending", metrics)
+
+    def test_chat_image_cache_evicts_least_recently_used_images_to_stay_bounded(self):
+        cache = desktop_app.OrderedDict()
+        with patch.object(desktop_app, "_MAX_CHAT_IMAGE_CACHE_BYTES", 5), \
+                patch.object(desktop_app, "_MAX_CHAT_IMAGE_CACHE_ENTRIES", 2):
+            desktop_app._remember_chat_image(cache, "first", ("image/png", b"123"))
+            desktop_app._remember_chat_image(cache, "second", ("image/png", b"45"))
+            self.assertEqual(
+                desktop_app._get_chat_image(cache, "first"),
+                ("image/png", b"123"),
+            )
+            desktop_app._remember_chat_image(cache, "third", ("image/png", b"6"))
+
+        self.assertEqual(list(cache), ["first", "third"])
+        self.assertEqual(
+            sum(len(value[1]) for value in cache.values() if value), 4
+        )
+
+    def test_chat_image_download_batch_respects_global_in_flight_limit(self):
+        batch = desktop_app._next_chat_image_batch(
+            {"a", "b", "c", "d"},
+            {"a"},
+            {"b"},
+            3,
+        )
+
+        self.assertEqual(set(batch), {"c", "d"})
+        self.assertEqual(
+            desktop_app._next_chat_image_batch(
+                {"a", "b"}, set(), {"in-flight"}, 1
+            ),
+            [],
+        )
+
+    def test_bilibili_avatar_batch_respects_global_in_flight_limit(self):
+        self.assertEqual(
+            desktop_app._next_bilibili_avatar_batch(
+                {"a", "b", "c"}, {"already-pending"}, 3
+            ),
+            ["a", "b"],
+        )
+        self.assertEqual(
+            desktop_app._next_bilibili_avatar_batch(
+                {"a", "b"}, {"one", "two"}, 2
+            ),
+            [],
+        )
+
+    def test_bilibili_avatar_failure_cache_evicts_oldest_entry(self):
+        failures = desktop_app.OrderedDict()
+        with patch.object(desktop_app, "_MAX_BILIBILI_AVATAR_FAILURES", 2):
+            desktop_app._remember_bilibili_avatar_failure(failures, "one", 1.0)
+            desktop_app._remember_bilibili_avatar_failure(failures, "two", 2.0)
+            desktop_app._remember_bilibili_avatar_failure(failures, "one", 3.0)
+            desktop_app._remember_bilibili_avatar_failure(failures, "three", 4.0)
+
+        self.assertEqual(list(failures), ["one", "three"])
+        self.assertEqual(failures["one"], 3.0)
+
+    def test_thanked_message_ids_retain_only_the_newest_entries(self):
+        ids = desktop_app.OrderedDict.fromkeys(["oldest", "middle", "newest"])
+        with patch.object(desktop_app, "_MAX_DESKTOP_THANKED_IDS", 2):
+            desktop_app._trim_desktop_thanked_ids(ids)
+
+        self.assertEqual(list(ids), ["middle", "newest"])
+
+    def test_gift_catalog_failures_retain_only_the_newest_rooms(self):
+        failures = desktop_app.OrderedDict(
+            [(("bilibili", "first"), 1.0), (("missevan", "second"), 2.0)]
+        )
+        with patch.object(desktop_app, "_MAX_GIFT_CATALOGS", 2):
+            desktop_app._remember_desktop_gift_catalog_failure(
+                failures, ("bilibili", "third"), 3.0
+            )
+
+        self.assertEqual(
+            list(failures),
+            [("missevan", "second"), ("bilibili", "third")],
+        )
+
+    @unittest.skipIf(desktop_app.QtWidgets is None, "PySide6 is not installed")
+    def test_gift_catalog_requests_respect_the_pending_limit(self):
+        window = SimpleNamespace(
+            _gift_catalogs=desktop_app.OrderedDict(),
+            _gift_catalog_pending={
+                ("bilibili", str(index))
+                for index in range(desktop_app._MAX_GIFT_CATALOGS)
+            },
+            _gift_catalog_failures=desktop_app.OrderedDict(),
+            _bilibili_avatar_cache={},
+            _bilibili_avatars_pending=set(),
+            _bilibili_avatar_failures=desktop_app.OrderedDict(),
+            _chat_image_cache=desktop_app.OrderedDict(),
+            _chat_images_pending=set(),
+            _run_task=Mock(),
+        )
+
+        desktop_app._DesktopWindow._queue_chat_images(window, [{
+            "type": "gift",
+            "platform": "bilibili",
+            "gift_id": "1",
+            "room_id": "new-room",
+        }])
+
+        window._run_task.assert_not_called()
+
+    def test_transcription_display_retains_only_the_newest_segments(self):
+        sessions = [
+            {"display_segments": [{"id": index} for index in range(3)]},
+            {"display_segments": [{"id": index} for index in range(3, 5)]},
+        ]
+
+        retained = desktop_app._trim_transcription_display_segments(
+            sessions, limit=3
+        )
+
+        self.assertEqual([item["id"] for item in retained], [2, 3, 4])
+        self.assertEqual(
+            [item["id"] for item in sessions[0]["display_segments"]], [2]
+        )
 
     @unittest.skipIf(desktop_app.QtWidgets is None, "PySide6 is not installed")
     def test_qt_metrics_include_parent_owned_bridges_not_in_pending_list(self):

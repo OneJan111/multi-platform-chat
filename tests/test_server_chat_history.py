@@ -73,18 +73,54 @@ class ServerChatHistoryTests(unittest.TestCase):
             poller._run()
         poller._stop.wait.assert_called_once_with(1.25)
 
-    def test_retains_all_messages_and_separates_chat_from_gifts(self):
-        history = ServerChatHistory()
-        for index in range(75):
-            history.append({"id": str(index), "text": f"chat {index}"}, is_gift=False)
-        history.append(
-            {"id": "gift-1", "currency": "USD", "value": "4.5"},
-            is_gift=True,
-        )
+    def test_retains_recent_messages_and_bounds_dedupe_state(self):
+        with (
+            patch("src.server_chat_history._MAX_HISTORY_MESSAGES", 3),
+            patch("src.server_chat_history._MAX_SEEN_MESSAGE_IDS", 3),
+        ):
+            history = ServerChatHistory()
+            for index in range(5):
+                history.append(
+                    {
+                        "id": str(index),
+                        "platform": "youtube",
+                        "text": f"chat {index}",
+                    },
+                    is_gift=False,
+                )
+            history.append(
+                {
+                    "id": "gift-1",
+                    "platform": "youtube",
+                    "currency": "USD",
+                    "value": "4.5",
+                },
+                is_gift=True,
+            )
 
-        self.assertEqual(len(history.chat()), 75)
-        self.assertEqual(len(history.gifts()), 1)
+        self.assertEqual([msg["id"] for msg in history.chat()], ["2", "3", "4"])
+        self.assertEqual([msg["id"] for msg in history.gifts()], ["gift-1"])
+        self.assertEqual(len(history._message_ids), 3)
         self.assertEqual(history.profit_totals(), {"USD": 4.5})
+
+    def test_message_id_stays_deduplicated_after_message_is_evicted(self):
+        with (
+            patch("src.server_chat_history._MAX_HISTORY_MESSAGES", 1),
+            patch("src.server_chat_history._MAX_SEEN_MESSAGE_IDS", 3),
+        ):
+            history = ServerChatHistory()
+            first = {"id": "first", "platform": "youtube"}
+            self.assertTrue(history.append(first, is_gift=False))
+            self.assertTrue(
+                history.append(
+                    {"id": "second", "platform": "youtube"},
+                    is_gift=False,
+                )
+            )
+
+            self.assertFalse(history.append(first, is_gift=False))
+
+        self.assertEqual([msg["id"] for msg in history.chat()], ["second"])
 
     def test_duplicate_message_ids_do_not_duplicate_messages_or_totals(self):
         history = ServerChatHistory()

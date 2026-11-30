@@ -1,6 +1,7 @@
 import unittest
 from collections import OrderedDict
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import desktop_app
 from desktop_app import (
@@ -14,6 +15,7 @@ from desktop_app import (
     _missevan_viewer_count,
     _saved_record_enabled_ids,
     _saved_splitter_sizes,
+    _trim_desktop_gift_event_history,
     _two_row_group_height,
     _youtube_channel_for_video,
     _youtube_channel_stream_map,
@@ -103,6 +105,13 @@ class DesktopResponsiveLayoutTests(unittest.TestCase):
         _accumulate_bilibili_gift_revenue(window, [corrected])
         self.assertEqual(window._bilibili_gift_revenue, {"bilibili:123": 3.5})
         self.assertIsNone(_bilibili_gift_revenue(messages[2]))
+
+    def test_desktop_gift_event_history_discards_oldest_ids(self):
+        events = OrderedDict((str(index), float(index)) for index in range(3))
+        with patch.object(desktop_app, "_MAX_DESKTOP_GIFT_EVENT_IDS", 2):
+            _trim_desktop_gift_event_history(events)
+
+        self.assertEqual(list(events), ["1", "2"])
 
     def test_default_feed_panels_fit_two_rows(self):
         self.assertEqual(_two_row_group_height(220, 180, 30), 100)

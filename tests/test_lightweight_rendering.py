@@ -93,6 +93,24 @@ class LightweightRenderingTests(unittest.TestCase):
         self.assertIn('title="&lt;Alice&gt;"', fallback)
         self.assertIn("&lt;", fallback)
 
+    def test_chat_avatar_failures_retain_only_recent_ids(self):
+        with chat_avatars._LOCK:
+            previous = chat_avatars._FAILURES.copy()
+            chat_avatars._FAILURES.clear()
+        try:
+            with patch.object(chat_avatars, "_MAX_FAILURES", 2):
+                chat_avatars._remember_failure("one", 1.0)
+                chat_avatars._remember_failure("two", 2.0)
+                chat_avatars._remember_failure("one", 3.0)
+                chat_avatars._remember_failure("three", 4.0)
+
+            self.assertEqual(list(chat_avatars._FAILURES), ["one", "three"])
+            self.assertEqual(chat_avatars._FAILURES["one"], 3.0)
+        finally:
+            with chat_avatars._LOCK:
+                chat_avatars._FAILURES.clear()
+                chat_avatars._FAILURES.update(previous)
+
     def test_simple_monitor_renders_trusted_user_avatar(self):
         tree = ast.parse((ROOT / "simple_app.py").read_text(encoding="utf-8"))
         function = next(
